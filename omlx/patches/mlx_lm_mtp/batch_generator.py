@@ -2164,6 +2164,7 @@ def _coarse_draft_head(model) -> Optional[_CoarseDraftHead]:
     if (
         not getattr(forward, "_omlx_lm_head_logits", False)
         or mtp is None
+        or getattr(lang, "_lm_head_override", None) is not None
         or getattr(getattr(lang, "args", None), "tie_word_embeddings", True)
         or not (is_quantized or is_dense)
         or "bias" in head
@@ -2525,6 +2526,8 @@ def _clone_mtp_head_cache(mtp_cache: List[Any]) -> List[Any]:
         for attr, val in vars(c).items():
             if isinstance(val, mx.array):
                 setattr(new, attr, val + 0)
+            elif isinstance(val, tuple) and all(isinstance(v, mx.array) for v in val):
+                setattr(new, attr, tuple(mx.array(v) for v in val))
             elif isinstance(val, list):
                 setattr(new, attr, list(val))
         return new

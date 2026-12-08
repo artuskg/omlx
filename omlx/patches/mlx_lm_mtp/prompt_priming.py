@@ -315,6 +315,8 @@ def _clone_mtp_cache(cache: List[Any]) -> List[Any]:
         for attr, value in vars(entry).items():
             if isinstance(value, mx.array):
                 setattr(clone, attr, value + 0)
+            elif isinstance(value, tuple) and all(isinstance(v, mx.array) for v in value):
+                setattr(clone, attr, tuple(mx.array(v) for v in value))
             elif isinstance(value, list):
                 setattr(clone, attr, list(value))
         return clone
@@ -386,6 +388,8 @@ def _snapshot_arrays(snapshot: _MtpPrefixSnapshot) -> list[Any]:
         for value in vars(entry).values():
             if isinstance(value, mx.array):
                 arrays.append(value)
+            elif isinstance(value, tuple) and all(isinstance(v, mx.array) for v in value):
+                arrays.extend(value)
     return arrays
 
 
@@ -1063,6 +1067,23 @@ def _capture_deferred_history(host, inputs, hidden, cache):
     return True
 
 
+def _update_prompt_cache(model, hidden, tokens, cache):
+    for host in _host_candidates(model):
+        update = getattr(host, "mtp_update_prompt_cache", None)
+        if callable(update):
+            update(hidden, tokens, cache)
+            return
+    model.mtp_forward(hidden, tokens, cache, logits_keep=1)
+
+
+def _append_cache_arrays(arrays, cache):
+    for layer in _flat_cache_entries(cache):
+        for name in ("keys", "values", "index_keys", "index_position_ids", "_pooled_index_keys"):
+            value = getattr(layer, name, None)
+            if value is not None:
+                arrays.append(value)
+
+
 def _flush_deferred_history(model, ctx, chunk_size=512):
     import mlx.core as mx
 
@@ -1076,22 +1097,10 @@ def _flush_deferred_history(model, ctx, chunk_size=512):
         raise RuntimeError("Deferred hidden/token history has different lengths")
     for start in range(0, count, chunk_size):
         end = min(start + chunk_size, count)
-        model.mtp_forward(
-            hidden[:, start:end], tokens[:, start:end], ctx.mtp_cache, logits_keep=1
-        )
-        # Match prompt priming's asynchronous materialization: no CPU/GPU
-        # barrier, and the catch-up work belongs to MTP reactivation cost.
+        _update_prompt_cache(model, hidden[:, start:end], tokens[:, start:end], ctx.mtp_cache)
+        # Catch-up runs on the same asynchronous path as ordinary priming.
         values = []
-        for layer in ctx.mtp_cache:
-            for part in getattr(layer, "caches", (layer,)):
-                values.extend(
-                    v
-                    for v in (
-                        getattr(part, "keys", None),
-                        getattr(part, "values", None),
-                    )
-                    if v is not None
-                )
+        _append_cache_arrays(values, ctx.mtp_cache)
         mx.async_eval(values)
     ctx.folded += count
     ctx.deferred_pairs = []
@@ -1184,11 +1193,7 @@ def _capture_single(
         pairs_hidden = normed[:, :-1]
         pairs_tokens = inputs[:, 1:]
 
-    # Fold through the public mtp_forward so every family's head layout
-    # (module, block list, CacheList head caches) is handled by its own
-    # model patch. The returned logits are never evaluated — nothing pulls
-    # on them, so the lm_head tail costs nothing.
-    host.mtp_forward(pairs_hidden, pairs_tokens, ctx.mtp_cache, logits_keep=1)
+    _update_prompt_cache(host, pairs_hidden, pairs_tokens, ctx.mtp_cache)
     ctx.folded += int(pairs_tokens.shape[1])
     ctx.pending_hidden = normed[:, -1:]
     ctx.expected_offset = offset_after
@@ -1202,17 +1207,7 @@ def _capture_single(
     # accumulates across a long prefill; the (1,1,H) pending row is evaluated
     # alongside so the chunk's full hidden can be freed.
     evals = [ctx.pending_hidden]
-    flat = []
-    for c in ctx.mtp_cache:
-        subs = getattr(c, "caches", None)
-        flat.extend(subs if subs else (c,))
-    for c in flat:
-        keys = getattr(c, "keys", None)
-        values = getattr(c, "values", None)
-        if keys is not None:
-            evals.append(keys)
-        if values is not None:
-            evals.append(values)
+    _append_cache_arrays(evals, ctx.mtp_cache)
     mx.async_eval(evals)
 
 

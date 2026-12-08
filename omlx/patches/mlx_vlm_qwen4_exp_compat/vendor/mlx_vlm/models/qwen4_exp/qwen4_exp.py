@@ -1,11 +1,21 @@
+import json
 import logging
 import re
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict
+from pathlib import Path
+from threading import Lock
 
 import mlx.core as mx
 import mlx.nn as nn
 
 from omlx.patches.mlx_vlm_mtp.qwen38_fp8 import dequantize_fp8_weights
+from omlx.patches.mlx_vlm_qwen4_exp_compat.lm_head_override import (
+    SIDECAR_NAME,
+    LMHeadOverride,
+)
 
+from ..base import InputEmbeddingsFeatures
 from ..qwen3_5 import Model as Qwen3_5Model
 from ..qwen3_5.qwen3_5 import sanitize_key
 from .config import ModelConfig
@@ -19,7 +29,7 @@ from .language import (
     get_mtp_runtime,
     get_ple_runtime_mode,
 )
-from .vision import VisionModel
+from .vision import _VISION_PREFIXES, TEXT_ONLY_LOAD, VisionModel, vision_weight_key
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +46,6 @@ _MTP_PREFIXES = (
 )
 # mlx-lm: its Qwen4 conversion saves the text model at the top level.
 _MLX_LM_PREFIXES = (
-    ("model.vision_tower.", "vision_tower."),
     ("model.", "language_model.model."),
     ("lm_head.", "language_model.lm_head."),
 )
@@ -155,6 +164,9 @@ def _from_mlx_lm_layout(model, weights):
     text = model.config.text_config
     renamed = {}
     for key, value in weights.items():
+        if key.startswith(_VISION_PREFIXES):
+            renamed[vision_weight_key(key)] = value
+            continue
         for old, new in _MLX_LM_PREFIXES:
             if key.startswith(old):
                 key = new + key[len(old) :]
@@ -178,25 +190,105 @@ def _from_mlx_lm_layout(model, weights):
                 renamed.setdefault(f"{path}.{name}", getattr(module, name))
     # mlx-lm: stores each Qwen4ExpRMSNorm weight as 1 + weight.
     _recenter_rmsnorm_weights(model, renamed)
-    patch_key = "vision_tower.patch_embed.proj.weight"
-    if patch_key in renamed and renamed[patch_key].ndim == 2:
-        vision = model.config.vision_config
-        renamed[patch_key] = renamed[patch_key].reshape(
-            -1,
-            vision.in_channels,
-            vision.temporal_patch_size,
-            vision.patch_size,
-            vision.patch_size,
-        )
     return renamed
+
+
+def _vision_shard_keys(checkpoint):
+    index = checkpoint / "model.safetensors.index.json"
+    if index.is_file():
+        shards = {}
+        for key, filename in json.loads(index.read_text())["weight_map"].items():
+            if key.startswith(_VISION_PREFIXES):
+                shards.setdefault(checkpoint / filename, []).append(key)
+        return shards
+
+    from safetensors import safe_open
+
+    shards = {}
+    for shard in sorted(checkpoint.glob("*.safetensors")):
+        if shard.name in (SIDECAR_NAME, "consolidated.safetensors") or shard.name.startswith(
+            "engram-"
+        ):
+            continue
+        with safe_open(str(shard), framework="np") as handle:
+            keys = [key for key in handle.keys() if key.startswith(_VISION_PREFIXES)]  # noqa: SIM118
+        if keys:
+            shards[shard] = keys
+    return shards
+
+
+def _prepare_vision_weights(weights, config, model, checkpoint):
+    """Apply mlx-vlm's source-weight transforms and native format defaults."""
+    from mlx_vlm.quantization.checkpoint import (
+        merge_quantization_configs,
+        transform_quantized_weights,
+    )
+
+    metadata = config.get("quantization_config") or (
+        config.get("text_config") or {}
+    ).get("quantization_config") or model.config.quantization_config
+    quantization = config.get("quantization") or model.config.quantization
+    weights, transformed = transform_quantized_weights(weights, metadata)
+    metadata = metadata or {}
+    method = metadata.get("quant_method")
+    if quantization is None and method != "fp8":
+        quantization = transformed
+    if quantization is None:
+        if method == "fp8":
+            from mlx_vlm.fp8 import transform_fp8_weights
+
+            config["quantization_config"] = metadata
+            weights, quantization = transform_fp8_weights(weights, config)
+        elif method in ("mxfp4", "mxfp8", "compressed-tensors"):
+            mode = method
+            if method == "compressed-tensors":
+                mode = "mxfp4" if metadata.get("format") == "mxfp4-pack-quantized" else "affine"
+            quantization = {
+                **(metadata if mode == "mxfp8" else {}),
+                "group_size": 32, "bits": 8 if mode == "mxfp8" else 4, "mode": mode,
+            }
+        elif {"group_size", "bits"} <= metadata.keys():
+            quantization = metadata
+        else:
+            hf_config = checkpoint / "hf_quant_config.json"
+            hf_quant = (
+                json.loads(hf_config.read_text()).get("quantization", {})
+                if not metadata and hf_config.is_file()
+                else metadata
+            )
+            if hf_quant.get("quant_algo") == "NVFP4":
+                quantization = {"group_size": 16, "bits": 4, "mode": "nvfp4"}
+
+    weights = {
+        vision_weight_key(key): value
+        for key, value in dequantize_fp8_weights(weights, copy_weights=False).items()
+    }
+    if transformed is not None and method == "fp8":
+        quantization = merge_quantization_configs(weights, quantization or transformed, transformed)
+    if quantization is not None:
+        config["quantization"] = {
+            vision_weight_key(key): value for key, value in quantization.items()
+        }
+    return weights
 
 
 class Model(Qwen3_5Model):
     def __init__(self, config: ModelConfig):
         nn.Module.__init__(self)
         self.config = config
+        for name in ("quantization", "quantization_config"):
+            quantization = getattr(config, name)
+            if isinstance(quantization, dict):
+                setattr(config, name, {
+                    vision_weight_key(key): value for key, value in quantization.items()
+                })
         self._renamed_module_paths = set()
-        if config.vision_config is not None:
+        self._text_only = TEXT_ONLY_LOAD.get()
+        self._vision_lock = Lock()
+        self._vision_users = 0
+        self._vision_pinned = config.vision_config is not None and not self._text_only
+        object.__setattr__(self, "_vision_shards_by_path", {})
+        if self._vision_pinned:
             self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
         if get_mtp_runtime().enabled:
@@ -210,7 +302,155 @@ class Model(Qwen3_5Model):
         source = source.replace(".ngram_embedding.shards.", ".ngram_embedding.")
         return source, source.removeprefix("language_model.")
 
+    def _vision_checkpoint(self, model_path):
+        path = model_path or self.config.model_path
+        if path is None:
+            raise ValueError("Pass the local Qwen4-Exp checkpoint path to load vision")
+        checkpoint = Path(path).resolve(strict=True)
+        if not checkpoint.is_dir():
+            raise NotADirectoryError(checkpoint)
+        return checkpoint
+
+    def has_vision_weights(self, model_path=None) -> bool:
+        """Check the index or safetensors headers without reading tensor data."""
+        if self.config.vision_config is None:
+            return False
+        with self._vision_lock:
+            return bool(self._vision_shards(self._vision_checkpoint(model_path)))
+
+    def _vision_shards(self, checkpoint):
+        if checkpoint not in self._vision_shards_by_path:
+            self._vision_shards_by_path[checkpoint] = _vision_shard_keys(checkpoint)
+        return self._vision_shards_by_path[checkpoint]
+
+    def load_vision(self, model_path=None) -> bool:
+        """Pin the vision tower, loading it if absent."""
+        with self._vision_lock:
+            loaded = "vision_tower" not in self
+            if loaded:
+                self._load_vision(model_path)
+            self._vision_pinned = True
+            return loaded
+
+    def _load_vision(self, model_path):
+        if self.config.vision_config is None:
+            raise ValueError("The Qwen4-Exp checkpoint has no vision configuration")
+        checkpoint = self._vision_checkpoint(model_path)
+        shards = self._vision_shards(checkpoint)
+        if not shards:
+            raise ValueError(f"The Qwen4-Exp checkpoint has no vision weights: {checkpoint}")
+
+        from mlx_vlm.utils import load_model_weights
+
+        weights = {}
+        for shard, keys in shards.items():
+            # MLX safetensors loads are lazy. Only the selected arrays are
+            # retained and evaluated, even in shards shared with text weights.
+            arrays = mx.load(str(shard))
+            weights.update((key, arrays[key]) for key in keys)
+            del arrays
+
+        token = TEXT_ONLY_LOAD.set(False)
+        try:
+            tower = VisionModel(self.config.vision_config)
+        finally:
+            TEXT_ONLY_LOAD.reset(token)
+        config_file = checkpoint / "config.json"
+        config = json.loads(config_file.read_text()) if config_file.is_file() else {}
+        if not config.get("vision_config"):
+            config["vision_config"] = asdict(self.config.vision_config)
+        weights = tower.sanitize(_prepare_vision_weights(weights, config, self, checkpoint))
+
+        # Keep the tower's normal module paths for the full loader's quantization
+        # predicate and strict shape/key validation.
+        holder = nn.Module()
+        holder.vision_tower = tower
+        load_model_weights(holder, config, weights, checkpoint, lazy=True, strict=True)
+        mx.eval(holder.parameters())
+        if getattr(self, "_omlx_fp16_recast", False):
+            from omlx.utils.model_loading import cast_bf16_params_to_fp16
+
+            cast_bf16_params_to_fp16(holder)
+        self.vision_tower = holder.vision_tower
+        self._text_only = False
+
+    def unload_vision(self) -> bool:
+        """Unpin the tower, deferring release while any request has a lease."""
+        with self._vision_lock:
+            self._vision_pinned = False
+            if self._vision_users or "vision_tower" not in self:
+                return False
+            self._release_vision()
+            return True
+
+    def _release_vision(self):
+        del self["vision_tower"]
+        self._text_only = True
+        mx.synchronize()
+        mx.clear_cache()
+
+    @contextmanager
+    def vision_lease(self, model_path=None):
+        """Keep vision resident while the caller encodes and evaluates its outputs."""
+        with self._vision_lock:
+            if "vision_tower" not in self:
+                self._load_vision(model_path)
+                self._vision_pinned = False
+            self._vision_users += 1
+        try:
+            yield
+        finally:
+            with self._vision_lock:
+                self._vision_users -= 1
+                if not self._vision_users and not self._vision_pinned:
+                    self._release_vision()
+
+    def get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
+        if pixel_values is None:
+            pixel_values = kwargs.get("pixel_values_videos")
+        if pixel_values is None:
+            return super().get_input_embeddings(input_ids, **kwargs)
+
+        image_grid = kwargs.get("image_grid_thw")
+        video_grid = kwargs.get("video_grid_thw")
+        cache = kwargs.get("vision_cache")
+        image_key = kwargs.get("_image_key")
+        features = kwargs.get("cached_image_features")
+        if features is None and cache is not None and image_key is not None:
+            features = cache.get(image_key)
+
+        needs_tower = features is None
+        with self.vision_lease() if needs_tower else nullcontext():
+            if needs_tower:
+                grid = image_grid if image_grid is not None else video_grid
+                features = self.vision_tower.encode(pixel_values, grid)
+                if cache is not None and image_key is not None:
+                    cache.put(image_key, features)
+
+            inputs_embeds, _ = self.merge_input_ids_with_image_features(
+                features,
+                self.language_model.model.embed_tokens(input_ids),
+                input_ids,
+                self.config.image_token_index,
+                self.config.video_token_index,
+            )
+            position_ids, rope_deltas = self.language_model.get_rope_index(
+                input_ids, image_grid, video_grid, kwargs.get("mask")
+            )
+            result = InputEmbeddingsFeatures(
+                inputs_embeds=inputs_embeds,
+                position_ids=position_ids,
+                rope_deltas=rope_deltas,
+            )
+            if needs_tower:
+                mx.eval(inputs_embeds, position_ids, rope_deltas)
+            return result
+
     def sanitize(self, weights):
+        if self._text_only:
+            weights = {
+                key: value for key, value in weights.items() if not key.startswith(_VISION_PREFIXES)
+            }
         weights = _from_mlx_lm_layout(self, weights)
         if get_ple_runtime_mode() == "mmap" and not getattr(
             self, "_omlx_preserve_qwen4_ple_for_quantization", False
@@ -334,7 +574,7 @@ class Model(Qwen3_5Model):
 
         sanitized = {}
         for key, value in weights.items():
-            key = sanitize_key(key)
+            key = vision_weight_key(sanitize_key(key))
             key = _NGRAM_SHARD_RE.sub(r".ngram_embedding.shards.\1", key)
             if "conv1d.weight" in key and value.shape[-1] != 1:
                 value = value.moveaxis(2, 1)
@@ -342,8 +582,20 @@ class Model(Qwen3_5Model):
         _normalize_ones_centered_rmsnorm_weights(self, sanitized)
         return sanitized
 
+    def _load_lm_head_override(self):
+        if self.config.model_path is None:
+            return
+        language = self.language_model
+        if language._lm_head_override is None:
+            language._lm_head_override = LMHeadOverride.load(
+                Path(self.config.model_path),
+                hidden_size=language.args.hidden_size,
+                vocab_size=language.args.vocab_size,
+            )
+
     def load_weights(self, weights, strict=True):
         result = super().load_weights(weights, strict=strict)
+        self._load_lm_head_override()
         mtp_enabled = get_mtp_runtime().enabled
         hybrid = 0 if mtp_enabled else fuse_hyper_connection_projections(self)
         fused_ple = fuse_resident_ple_embeddings(self)

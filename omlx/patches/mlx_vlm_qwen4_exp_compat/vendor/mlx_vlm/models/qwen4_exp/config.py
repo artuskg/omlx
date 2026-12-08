@@ -96,7 +96,9 @@ class TextConfig(BaseModelConfig):
             ]
         else:
             self.layer_types = [
-                "qwen_sparse_attention" if kind == "full_attention" else kind
+                "qwen_sparse_attention"
+                if kind in ("full_attention", "indexed_attention")
+                else kind
                 for kind in self.layer_types
             ]
 
@@ -178,6 +180,7 @@ class ModelConfig(BaseModelConfig):
     eos_token_id: Optional[Union[int, List[int]]] = None
     quantization: Optional[Dict] = None
     quantization_config: Optional[Dict] = None
+    model_path: str | None = None
 
     def __post_init__(self):
         if self.image_token_index is None:

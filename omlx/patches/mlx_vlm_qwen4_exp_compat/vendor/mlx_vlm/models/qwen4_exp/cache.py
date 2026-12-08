@@ -233,6 +233,8 @@ def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
 class QuantizedKVCache(_BaseCache):
     step = 256
     geometric_growth = False
+    geometric_growth_limit: int | None = None
+    long_growth_step = 4096
 
     def __init__(self, group_size: int = 64, bits: int = 8):
         self.keys = None
@@ -252,9 +254,16 @@ class QuantizedKVCache(_BaseCache):
             if self.geometric_growth:
                 old_capacity = 0 if self.keys is None else self.keys[0].shape[-2]
                 needed = prev + num_steps
-                capacity = ((needed + self.step - 1) // self.step) * self.step
-                if old_capacity and self._geometric_capacity_managed:
-                    capacity = max(capacity, 2 * old_capacity)
+                limit = self.geometric_growth_limit
+                if limit is not None and needed > limit:
+                    step = self.long_growth_step
+                    capacity = -(-needed // step) * step
+                else:
+                    capacity = -(-needed // self.step) * self.step
+                    if old_capacity and self._geometric_capacity_managed:
+                        capacity = max(capacity, 2 * old_capacity)
+                    if limit is not None:
+                        capacity = min(capacity, limit)
                 shape = (B, n_kv_heads, capacity)
             else:
                 new_steps = (self.step + num_steps - 1) // self.step * self.step

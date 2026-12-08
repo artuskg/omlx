@@ -34,7 +34,7 @@ import itertools
 import json
 import logging
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -65,7 +65,6 @@ from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
 from ..patches.ernie5_5 import loading as ernie5_5_loading
 from ..patches.ernie5_5.processing import TokenizedPrompt
-from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
 from ..patches.inkling2 import INKLING2_MODEL_TYPES
@@ -74,6 +73,7 @@ from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
+from ..patches.mlx_vlm_qwen4_exp_compat.chat import install_segment_chat
 from ..patches.muse_spark import model as muse_spark_model
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
@@ -84,14 +84,14 @@ from ..reasoning_effort import (
 )
 from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
-from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
-from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
     compute_per_image_hashes,
     extract_images_from_messages,
     extract_media_from_messages,
     image_hash_prefixes,
 )
+from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
+from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
@@ -1263,8 +1263,20 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
         return
 
     import safetensors
+    from mlx_vlm import utils as vlm_utils
 
+    from ..patches.mlx_vlm_qwen4_exp_compat.lm_head_override import SIDECAR_NAME
     from ..patches.mlx_vlm_qwen4_exp_compat.ple_load_resources import ple_load_resources
+
+    original_load_safetensors = vlm_utils._load_safetensors
+    sidecar = (model_dir / SIDECAR_NAME).resolve()
+
+    def _load_safetensors_without_sidecar(filename):
+        # Unindexed mlx-vlm loads glob every safetensors file. The sidecar
+        # uses lm_head.weight too, so it must never enter that merged dict.
+        if Path(filename).resolve() == sidecar:
+            return {}
+        return original_load_safetensors(filename)
 
     original_safe_open = safetensors.safe_open
     is_target_shard = _model_shard_matcher(model_dir)
@@ -1297,6 +1309,9 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
         return handle
 
     safetensors.safe_open = _patched_safe_open
+    exclude_sidecar = is_qwen4_exp_model_type(model_type) and sidecar.is_file()
+    if exclude_sidecar:
+        vlm_utils._load_safetensors = _load_safetensors_without_sidecar
     try:
         logger.info(
             "%s pre-quantization sanitize active for %s",
@@ -1306,6 +1321,8 @@ def _force_qwen4_exp_sanitize_on_load(model_dir: Path):
         with ple_load_resources():
             yield
     finally:
+        if exclude_sidecar:
+            vlm_utils._load_safetensors = original_load_safetensors
         safetensors.safe_open = original_safe_open
 
 
@@ -1408,6 +1425,11 @@ _QWEN_VISION_MODELS = {
 
 # Grid-based VLMs whose flat vision features can be split with grid_thw.
 _GRID_VISION_MODELS = _QWEN_VISION_MODELS | {"glm5_next"}
+
+
+class _Qwen4VisionLoadError(RuntimeError):
+    """Distinguish a tower load failure from a recoverable cache miss."""
+
 
 # Model types eligible for the processor-free cached-input path (see
 # ``VLMBatchedEngine._try_build_cached_vision_inputs``). mimo variants are
@@ -2253,7 +2275,9 @@ class VLMBatchedEngine(BaseEngine):
         if restored:
             logger.info("Rebound %d mlx-vlm 1-bit modules to stock MLX", restored)
 
-        if self.model_type in NATIVE_VIDEO_MODEL_TYPES:
+        if self.model_type in NATIVE_VIDEO_MODEL_TYPES or is_qwen4_exp_model_type(
+            self.model_type
+        ):
             self._native_video = attach_native_video_processor(
                 self._processor, self._model_name
             )
@@ -2582,7 +2606,9 @@ class VLMBatchedEngine(BaseEngine):
                 cache_dir=vision_ssd_dir,
                 # Agent sessions resend 20-90 screenshots; bound by bytes.
                 max_memory_entries=4096,
-                max_memory_bytes=1024**3,
+                max_memory_bytes=getattr(
+                    self._scheduler_config, "vision_feature_cache_max_bytes", 1024**3
+                ),
                 numerics=numerics_revision_for_model(self._vlm_model),
             )
             logger.info(
@@ -3680,6 +3706,8 @@ class VLMBatchedEngine(BaseEngine):
             )
             pv = pv.astype(dtype)
             result = model.vision_tower(pv, grid_thw)
+            if is_qwen4_exp_model_type(model_type):
+                mx.eval(result)
             # qwen3_5 returns (hidden_states, _), qwen2_vl returns hidden_states
             if isinstance(result, tuple):
                 return result[0]
@@ -3717,10 +3745,11 @@ class VLMBatchedEngine(BaseEngine):
         self,
         pixel_values: Any,
         extra_model_inputs: dict,
-        cached_per_image: List[Any],
-        per_hashes: List[str],
-        image_token_count: Optional[int],
-    ) -> Optional[mx.array]:
+        cached_per_image: list[Any],
+        per_hashes: list[str],
+        image_token_count: int | None,
+        compute_features: Callable | None = None,
+    ) -> mx.array | None:
         """Encode only uncached images and combine with cached ones in order.
 
         Qwen-style towers attend within each image, so a subset encodes
@@ -3752,8 +3781,7 @@ class VLMBatchedEngine(BaseEngine):
         if sum(rows) != pixel_values.shape[0]:
             return None
 
-        vision_tower = getattr(model, "vision_tower", None)
-        merge_sq = getattr(vision_tower, "spatial_merge_size", 2) ** 2
+        merge_sq = self._vision_spatial_merge_size() ** 2
         # A token count mismatch means a different resize regime.
         for f, (t, h, w) in zip(cached_per_image, grids):
             if f is not None and f.shape[0] != (t * h * w) // merge_sq:
@@ -3770,7 +3798,8 @@ class VLMBatchedEngine(BaseEngine):
             grid_miss = mx.array([grids[i] for i in miss_idx])
             miss_inputs = dict(extra_model_inputs)
             miss_inputs["image_grid_thw"] = grid_miss
-            features_miss = self._compute_vision_features(pv_miss, miss_inputs)
+            compute = compute_features or self._compute_vision_features
+            features_miss = compute(pv_miss, miss_inputs)
             if features_miss is None:
                 return None
             mx.eval(features_miss)
@@ -3783,8 +3812,8 @@ class VLMBatchedEngine(BaseEngine):
             full = list(cached_per_image)
             for i, f in zip(miss_idx, split_miss):
                 full[i] = f
-                self._vision_cache.put(
-                    per_hashes[i], self._model_name, f, grid=grids[i]
+                self._cache_image_feature(
+                    per_hashes[i], f, grids[i], from_batch=len(split_miss) > 1
                 )
             combined = mx.concatenate(full, axis=0)
             if not self._vision_features_match_image_tokens(
@@ -3797,6 +3826,8 @@ class VLMBatchedEngine(BaseEngine):
                 num_images,
             )
             return combined
+        except _Qwen4VisionLoadError:
+            raise
         except Exception:
             logger.debug(
                 "Partial vision encoding failed, recomputing all images",
@@ -3807,8 +3838,9 @@ class VLMBatchedEngine(BaseEngine):
     def _try_build_cached_vision_inputs(
         self,
         prompt: str,
-        images: List[Any],
-    ) -> Optional[Dict[str, Any]]:
+        images: list[Any],
+        compute_features: Callable | None = None,
+    ) -> dict[str, Any] | None:
         """Build ``prepare_inputs``-style inputs, preprocessing only cache misses.
 
         Splits the prompt on the vision marker, tokenizes the text chunks, and
@@ -3841,7 +3873,9 @@ class VLMBatchedEngine(BaseEngine):
                 or it_id is None
             ):
                 return None
-            merge_sq = int(getattr(image_processor, "merge_size", 2)) ** 2
+            merge_sq = int(getattr(
+                image_processor, "merge_size", self._vision_spatial_merge_size()
+            )) ** 2
             vs_tok = tokenizer.convert_ids_to_tokens(vs_id)
             it_tok = tokenizer.convert_ids_to_tokens(it_id)
             ve_tok = tokenizer.convert_ids_to_tokens(ve_id)
@@ -3895,7 +3929,8 @@ class VLMBatchedEngine(BaseEngine):
                 if any(g is None for g in miss_grids):
                     return None
                 miss_kw = {"image_grid_thw": mx.array(miss_grids)}
-                features_miss = self._compute_vision_features(miss_pv, miss_kw)
+                compute = compute_features or self._compute_vision_features
+                features_miss = compute(miss_pv, miss_kw)
                 if features_miss is None:
                     return None
                 mx.eval(features_miss)
@@ -3907,11 +3942,11 @@ class VLMBatchedEngine(BaseEngine):
                 for k, i in enumerate(miss_idx):
                     feats[i] = split_miss[k]
                     grids[i] = miss_grids[k]
-                    self._vision_cache.put(
+                    self._cache_image_feature(
                         per_hashes[i],
-                        self._model_name,
                         split_miss[k],
-                        grid=miss_grids[k],
+                        miss_grids[k],
+                        from_batch=len(split_miss) > 1,
                     )
 
             token_ids: List[int] = []
@@ -3955,12 +3990,32 @@ class VLMBatchedEngine(BaseEngine):
                 ),
                 "cached_image_features": combined,
             }
+        except _Qwen4VisionLoadError:
+            raise
         except Exception:
             logger.debug(
                 "Cached-input fast path failed; falling back to full preprocessing",
                 exc_info=True,
             )
             return None
+
+    def _vision_spatial_merge_size(self) -> int:
+        model = self._vlm_model
+        tower = getattr(model, "vision_tower", None)
+        if tower is None:
+            tower = getattr(model, "vision_model", None)
+        vision_config = getattr(getattr(model, "config", None), "vision_config", None)
+        return getattr(
+            tower, "spatial_merge_size", getattr(vision_config, "spatial_merge_size", 2)
+        )
+
+    def _cache_image_feature(self, image_hash, feature, grid, *, from_batch):
+        if from_batch:
+            # A slice can keep the entire batch allocation alive while the LRU
+            # only charges for the slice. Copy and evaluate before storing it.
+            feature = mx.array(feature)
+            mx.eval(feature)
+        self._vision_cache.put(image_hash, self._model_name, feature, grid=grid)
 
     def _split_vision_features(
         self,
@@ -4027,11 +4082,7 @@ class VLMBatchedEngine(BaseEngine):
             grid_thw = extra_model_inputs.get("image_grid_thw")
             if grid_thw is None:
                 return None
-            vision_tower = getattr(self._vlm_model, "vision_tower", None)
-            if vision_tower is None:
-                vision_tower = getattr(self._vlm_model, "vision_model", None)
-            spatial_merge_size = getattr(vision_tower, "spatial_merge_size", 2)
-            merge_sq = spatial_merge_size**2
+            merge_sq = self._vision_spatial_merge_size() ** 2
             per_image_tokens = []
             for i in range(num_images):
                 t, h, w = int(grid_thw[i, 0]), int(grid_thw[i, 1]), int(grid_thw[i, 2])
@@ -4115,7 +4166,11 @@ class VLMBatchedEngine(BaseEngine):
             return None
 
     def _cached_video_features(
-        self, video_identity: str, input_ids: Any, extra_model_inputs: dict
+        self,
+        video_identity: str,
+        input_ids: Any,
+        extra_model_inputs: dict,
+        compute_features: Callable | None = None,
     ) -> mx.array | None:
         """Vision features of a request's clips, through the vision feature cache.
 
@@ -4133,10 +4188,13 @@ class VLMBatchedEngine(BaseEngine):
             return features
         try:
             # The vision tower encodes a video grid exactly like an image grid.
-            features = self._compute_vision_features(
+            compute = compute_features or self._compute_vision_features
+            features = compute(
                 extra_model_inputs["pixel_values_videos"],
                 {"image_grid_thw": extra_model_inputs.get("video_grid_thw")},
             )
+        except _Qwen4VisionLoadError:
+            raise
         except Exception:
             logger.debug(
                 "Video feature computation failed, using full pipeline", exc_info=True
@@ -4179,6 +4237,20 @@ class VLMBatchedEngine(BaseEngine):
             if extra_model_inputs.get(key) is not None
         }
 
+    @contextlib.contextmanager
+    def _use_qwen4_vision(self):
+        """Hold the shared tower until this request has evaluated its outputs."""
+        model = self._vlm_model
+        model_path = getattr(model.config, "model_path", None) or self._model_name
+        with contextlib.ExitStack() as lease:
+            try:
+                lease.enter_context(model.vision_lease(model_path))
+            except Exception as exc:
+                raise _Qwen4VisionLoadError(
+                    f"Could not load Qwen4-Exp vision weights for {model_path}"
+                ) from exc
+            yield
+
     def _prepare_vision_inputs(
         self,
         messages: list[dict[str, Any]],
@@ -4189,14 +4261,49 @@ class VLMBatchedEngine(BaseEngine):
         is_partial: bool | None = None,
         videos: list[str] | None = None,
         video_hashes: list[str] | None = None,
-    ) -> Tuple[
-        List[int],
-        Optional[mx.array],
-        Optional[Dict[str, Any]],
-        Optional[str],
+    ) -> tuple[
+        list[int],
+        mx.array | None,
+        dict[str, Any] | None,
+        str | None,
         int,
-        List[Tuple[int, str]],
+        list[tuple[int, str]],
     ]:
+        """Prepare a request, keeping any needed tower alive until evaluation."""
+        with contextlib.ExitStack() as request:
+            acquired = False
+
+            def ensure_vision():
+                nonlocal acquired
+                if not acquired and is_qwen4_exp_model_type(self.model_type):
+                    request.enter_context(self._use_qwen4_vision())
+                    acquired = True
+
+            return self._prepare_vision_inputs_impl(
+                messages,
+                images,
+                audio,
+                chat_template_kwargs,
+                tools,
+                is_partial,
+                videos,
+                video_hashes,
+                ensure_vision=ensure_vision,
+            )
+
+    def _prepare_vision_inputs_impl(
+        self,
+        messages: list[dict[str, Any]],
+        images: list[Any],
+        audio: list | None = None,
+        chat_template_kwargs: dict[str, Any] | None = None,
+        tools: list[dict] | None = None,
+        is_partial: bool | None = None,
+        videos: list[str] | None = None,
+        video_hashes: list[str] | None = None,
+        *,
+        ensure_vision: Callable[[], None],
+    ):
         """
         Run the full VLM preprocessing pipeline:
         1. Apply chat template with image placeholders
@@ -4264,12 +4371,19 @@ class VLMBatchedEngine(BaseEngine):
             is_qwen4_exp_model_type(model_type)
             and (num_images or num_videos)
             and "vision_tower" not in self._vlm_model
+            and not self._vlm_model.has_vision_weights(
+                getattr(self._vlm_model.config, "model_path", None) or self._model_name
+            )
         ):
             raise InvalidRequestError(
                 "This checkpoint is a text-only conversion and does not support "
                 "image or video input.",
                 field="messages",
             )
+
+        def compute_features(pixels, model_inputs):
+            ensure_vision()
+            return self._compute_vision_features(pixels, model_inputs)
 
         cumulative_hashes = image_hash_prefixes(images)
         if model_type == QWEN4_EXP_MODEL_TYPE:
@@ -4429,7 +4543,7 @@ class VLMBatchedEngine(BaseEngine):
         fast_cached_features = None
         inputs = None
         if num_audios == 0 and num_videos == 0:
-            fast = self._try_build_cached_vision_inputs(prompt, images)
+            fast = self._try_build_cached_vision_inputs(prompt, images, compute_features)
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
@@ -4688,7 +4802,7 @@ class VLMBatchedEngine(BaseEngine):
                     image_cache_key_start = 0
                     image_hash = self._video_cache_identity(video_hashes or [])
                 video_features = self._cached_video_features(
-                    image_hash, input_ids, extra_model_inputs
+                    image_hash, input_ids, extra_model_inputs, compute_features
                 )
                 if video_features is not None:
                     call_kwargs["cached_image_features"] = video_features
@@ -4760,6 +4874,7 @@ class VLMBatchedEngine(BaseEngine):
                         cached_per_image,
                         per_hashes,
                         image_token_count,
+                        compute_features,
                     )
                     if partial is not None:
                         call_kwargs["cached_image_features"] = partial
@@ -4768,7 +4883,7 @@ class VLMBatchedEngine(BaseEngine):
                 if not used_cached_features:
                     # Some or all uncached — compute all, then cache per-image
                     try:
-                        features = self._compute_vision_features(
+                        features = compute_features(
                             pixel_values, extra_model_inputs
                         )
                         if (
@@ -4789,8 +4904,8 @@ class VLMBatchedEngine(BaseEngine):
                                     zip(per_hashes, per_features)
                                 ):
                                     grid = _grid_row(grid_thw, j)
-                                    self._vision_cache.put(
-                                        h, self._model_name, f, grid=grid
+                                    self._cache_image_feature(
+                                        h, f, grid, from_batch=len(per_features) > 1
                                     )
                                 logger.debug(
                                     "Vision feature cache miss, stored %d per-image entries",
@@ -4805,6 +4920,8 @@ class VLMBatchedEngine(BaseEngine):
                                     "Vision feature cache miss, stored whole-request: %s",
                                     image_hash[:16],
                                 )
+                    except _Qwen4VisionLoadError:
+                        raise
                     except Exception:
                         logger.debug(
                             "Vision feature computation failed, using full pipeline",
@@ -4822,6 +4939,8 @@ class VLMBatchedEngine(BaseEngine):
             # Run vision encoder + embedding merge.
             # Pass attention_mask as 'mask' — mlx-vlm models (e.g. Gemma 3)
             # expect it as a positional/keyword arg named 'mask'.
+            if "cached_image_features" not in call_kwargs:
+                ensure_vision()
             try:
                 embed_features = self._vlm_model.get_input_embeddings(
                     input_ids, pixel_values, mask=attention_mask, **call_kwargs
@@ -4836,6 +4955,7 @@ class VLMBatchedEngine(BaseEngine):
                     )
                     self._vision_cache_enabled = False
                     call_kwargs.pop("cached_image_features")
+                    ensure_vision()
                     embed_features = self._vlm_model.get_input_embeddings(
                         input_ids, pixel_values, mask=attention_mask, **call_kwargs
                     )
@@ -4861,6 +4981,8 @@ class VLMBatchedEngine(BaseEngine):
             _capture_vlm_position_state(
                 getattr(self._vlm_model, "language_model", None), extra_kwargs
             )
+            if is_qwen4_exp_model_type(model_type):
+                mx.eval(extra_kwargs, call_kwargs.get("cached_image_features"))
 
             if model_type in {"mimo_v2", "mimo_v2_flash"} and has_audio:
                 from ..patches.mimo_v2.audio import audio_cache_key_ranges
