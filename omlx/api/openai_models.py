@@ -11,7 +11,8 @@ These models define the request and response schemas for:
 """
 
 import json
-from typing import Annotated, Any, Dict, List, Optional, Union
+import math
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator, model_validator
 
@@ -398,6 +399,12 @@ class ChatCompletionRequest(BaseModel):
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
 
+    steering_mode: Literal["off", "auto", "on"] | None = None
+    steering_scale: float | None = Field(
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False
+    )
+    core_parameters: dict[str, Any] | None = None
+
     @field_validator("stop", mode="before")
     @classmethod
     def coerce_stop(cls, v):
@@ -432,6 +439,48 @@ class ChatCompletionRequest(BaseModel):
         template_kwargs["enable_thinking"] = self.enable_thinking
         self.chat_template_kwargs = template_kwargs
         return self
+
+    @model_validator(mode="after")
+    def normalize_steering_parameters(self) -> "ChatCompletionRequest":
+        """Validate steering settings supplied in core_parameters."""
+        if self.core_parameters is None:
+            return self
+        mode = self.core_parameters.get("steering_mode")
+        if mode is not None:
+            if mode not in ("off", "auto", "on"):
+                raise ValueError(
+                    "core_parameters.steering_mode must be 'off', 'auto', or 'on'"
+                )
+            if self.steering_mode is not None and self.steering_mode != mode:
+                raise ValueError(
+                    "steering_mode conflicts with core_parameters.steering_mode"
+                )
+            self.steering_mode = mode
+        raw_scale = self.core_parameters.get("steering_scale")
+        if raw_scale is not None:
+            try:
+                scale = float(raw_scale)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("core_parameters.steering_scale must be numeric") from exc
+            if not math.isfinite(scale) or not 0.0 <= scale <= 1.0:
+                raise ValueError(
+                    "core_parameters.steering_scale must be finite and in [0.0, 1.0]"
+                )
+            if self.steering_scale is not None and abs(self.steering_scale - scale) > 1e-6:
+                raise ValueError(
+                    "steering_scale conflicts with core_parameters.steering_scale"
+                )
+            self.steering_scale = scale
+        return self
+
+    @property
+    def requests_active_steering(self) -> bool:
+        """Whether the request asks for a steering mode or a positive scale."""
+        return self.steering_mode in ("on", "auto") or (
+            self.steering_mode is None
+            and self.steering_scale is not None
+            and self.steering_scale > 0.0
+        )
 
 
 class AssistantMessage(BaseModel):

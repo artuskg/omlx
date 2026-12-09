@@ -44,6 +44,12 @@ caffeinate -d -i -s omlx serve ./Qwen4-M4-oQe-1207 \
 - For **128K context on 32 GB Macs**, serve with `--num-draft-tokens 0` and 64-token prefill chunks.
 - On **Apple M4 Max (128 GB)**, `--num-draft-tokens 2` or `3` reaches `90–123 tok/s` with the `oQe`-refined 1207 MTP head (`12/12` bitwise greedy parity verified).
 
+## Steering request fields
+
+This build uses checkpoint generation. The chat endpoint returns a JSON error
+for unsupported steering requests before opening a stream.
+See [Qwen4 serving behavior for steering requests](docs/qwen4-flashalign-steering.md).
+
 ## License
 
 Apache-2.0 (same as upstream [`jundot/omlx`](https://github.com/jundot/omlx)).

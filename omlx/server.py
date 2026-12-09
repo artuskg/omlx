@@ -5165,6 +5165,10 @@ async def create_chat_completion(
     ```
     """
     _reject_lone_surrogates(request)
+    if request.requests_active_steering:
+        raise InvalidRequestError(
+            "Steering is unavailable for this endpoint.", field="steering_mode"
+        )
     # Log incoming request summary at debug, message content at trace
     logger.debug(
         f"Chat completion request received: model={request.model}, "
