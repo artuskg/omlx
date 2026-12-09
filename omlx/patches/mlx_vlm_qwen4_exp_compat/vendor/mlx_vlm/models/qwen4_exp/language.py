@@ -46,6 +46,7 @@ from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
 from omlx.patches.vlm_batch_kv_capacity import install_capacity_methods
 
+from . import flashalign as _flashalign
 from .cache import BatchKVCache, KVCache, QuantizedKVCache, dynamic_roll
 from mlx_vlm.models.cache import ArraysCache
 from mlx_vlm.speculative.cache_state import start_speculative_cache
@@ -3364,6 +3365,12 @@ class Qwen4ExpGatedResidual(nn.Module):
     def __call__(
         self, hyper_input: mx.array, target_verify: bool = False, write=None
     ):
+        if _flashalign.ACTIVE_STEERING.get() is not None:
+            steered = _flashalign.dispatch_gated_residual(
+                self, hyper_input, target_verify, write, _hc_write, hc_fused
+            )
+            if steered is not None:
+                return steered
         # ``write`` is a pending (branch, gate) residual write onto hyper_input.
         # The written residual comes back as the passthrough; the mixer (no
         # block_inject_weight) then returns (mixed, written).

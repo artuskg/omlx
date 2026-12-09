@@ -398,7 +398,6 @@ class ChatCompletionRequest(BaseModel):
     # Per-token log probabilities of the generated tokens
     logprobs: Optional[bool] = None
     top_logprobs: Optional[int] = Field(default=None, ge=0, le=20)
-
     steering_mode: Literal["off", "auto", "on"] | None = None
     steering_scale: float | None = Field(
         default=None, ge=0.0, le=1.0, allow_inf_nan=False

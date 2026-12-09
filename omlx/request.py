@@ -273,16 +273,28 @@ class Request:
     )
     rope_deltas: float = 0.0  # Per-request mRoPE position delta (set after VLM prefill)
 
+    # FlashAlign / GLP runtime steering state (isolated per-request; None = exact Stock)
+    steering_mode: Optional[str] = None
+    steering_scale: Optional[float] = None
+    steering_cache_key: Optional[str] = None
+    steering_session: Optional[Any] = None
+    steering_latch_allowed: bool = True
+
     @property
     def vlm_extra_keys_for_cache(self) -> Optional[Tuple[str, ...]]:
-        """Whole-request image hash wrapped as extra_keys tuple."""
+        """Whole-request image and/or steering isolation keys for prefix cache hashing."""
+        keys: list[str] = []
+        if self.steering_cache_key:
+            keys.append(self.steering_cache_key)
         if self.vlm_image_hash:
-            return (self.vlm_image_hash,)
-        return None
+            keys.append(self.vlm_image_hash)
+        return tuple(keys) if keys else None
 
     @property
     def vlm_extra_key_token_start_for_cache(self) -> Optional[int]:
-        """Token index where image-specific cache keying begins."""
+        """Token index where extra cache keying begins (0 when steering is active)."""
+        if self.steering_cache_key:
+            return 0
         if self.vlm_image_hash:
             return self.vlm_cache_key_start
         return None
@@ -291,12 +303,19 @@ class Request:
     def vlm_extra_key_ranges_for_cache(
         self,
     ) -> Optional[List[Tuple[int, Tuple[str, ...]]]]:
-        """Segmented VLM cache key ranges for per-image-turn keying."""
+        """Segmented VLM/steering cache key ranges."""
         if not self.vlm_cache_key_ranges:
             return None
-        return [
-            (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
-        ]
+        if not self.steering_cache_key:
+            return [
+                (start, (image_hash,)) for start, image_hash in self.vlm_cache_key_ranges
+            ]
+        ranges: List[Tuple[int, Tuple[str, ...]]] = []
+        if self.vlm_cache_key_ranges[0][0] > 0:
+            ranges.append((0, (self.steering_cache_key,)))
+        for start, image_hash in self.vlm_cache_key_ranges:
+            ranges.append((start, (self.steering_cache_key, image_hash)))
+        return ranges
 
     # Metadata
     finish_reason: Optional[str] = None

@@ -5155,6 +5155,9 @@ class VLMBatchedEngine(BaseEngine):
             "generation_prompt_text",
             "generation_prompt_persists",
             "system_prefix_ids",
+            "steering_mode",
+            "steering_scale",
+            "steering_latch_allowed",
         ):
             if kwargs.get(key) is not None:
                 specprefill_kwargs[key] = kwargs.pop(key)

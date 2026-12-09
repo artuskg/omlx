@@ -18,6 +18,7 @@ from omlx.patches.mlx_vlm_qwen4_exp_compat.lm_head_override import (
 from ..base import InputEmbeddingsFeatures
 from ..qwen3_5 import Model as Qwen3_5Model
 from ..qwen3_5.qwen3_5 import sanitize_key
+from . import flashalign
 from .config import ModelConfig
 from .language import (
     LanguageModel,
@@ -593,9 +594,37 @@ class Model(Qwen3_5Model):
                 vocab_size=language.args.vocab_size,
             )
 
+    def _load_steering_sidecar(self):
+        language = self.language_model
+        core = language.model
+        num_layers = len(core.layers)
+        for lidx in range(num_layers):
+            target = (
+                core.layers[lidx + 1].attn_hyper_connection
+                if (lidx + 1 < num_layers)
+                else core.hyper_connection_mixer
+            )
+            target._fa_layer_idx = lidx
+        mtp = getattr(self, "mtp", None)
+        if mtp is not None and hasattr(mtp, "hyper_connection_mixer"):
+            mtp.hyper_connection_mixer._fa_layer_idx = -1
+        if getattr(language, "_steering_sidecar", None) is None:
+            model_path = (
+                Path(self.config.model_path) if self.config.model_path is not None else None
+            )
+            sidecar = flashalign.maybe_load_sidecar_for_model(
+                model_path,
+                hidden_size=language.args.hidden_size,
+                hc_count=getattr(language.args, "hc_count", 4),
+                num_layers=num_layers,
+            )
+            language._steering_sidecar = sidecar
+            self._steering_sidecar = sidecar
+
     def load_weights(self, weights, strict=True):
         result = super().load_weights(weights, strict=strict)
         self._load_lm_head_override()
+        self._load_steering_sidecar()
         mtp_enabled = get_mtp_runtime().enabled
         hybrid = 0 if mtp_enabled else fuse_hyper_connection_projections(self)
         fused_ple = fuse_resident_ple_embeddings(self)

@@ -22,7 +22,7 @@ import time
 from array import array
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Collection, Container
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -5009,11 +5009,12 @@ class Scheduler:
                     first_chunk=processed_tokens == 0,
                 )
                 _bind_prefill_prompt_ids(self.model, request)
-                prefill_out = prefill_model(
-                    input_arr[:, :n_to_process],
-                    cache=prompt_cache,
-                    **model_kwargs,
-                )
+                with self._steering_ctx(request, decision_phase=False):
+                    prefill_out = prefill_model(
+                        input_arr[:, :n_to_process],
+                        cache=prompt_cache,
+                        **model_kwargs,
+                    )
                 if capture_from is not None:
                     self._dflash_seed_prefill(
                         request, prefill_out, capture_from, chunk_start + capture_from
@@ -7257,6 +7258,8 @@ class Scheduler:
         Its first chunk runs in _advance_chunked_prefills once the helper sends
         it. A block drafter's layers come back from whichever Mac runs them.
         """
+        if request.steering_cache_key:
+            return False
         session = self._prefill_helper
         if (
             session is None
@@ -7890,7 +7893,8 @@ class Scheduler:
             first_chunk=state.tokens_processed == 0,
         )
         _bind_prefill_prompt_ids(self.model, state.request)
-        prefill_out = prefill_model(chunk, cache=state.cache, **chunk_kwargs)
+        with self._steering_ctx(state.request, decision_phase=False):
+            prefill_out = prefill_model(chunk, cache=state.cache, **chunk_kwargs)
         if capture_from is not None:
             self._dflash_seed_prefill(
                 state.request, prefill_out, capture_from, chunk_start + capture_from
@@ -11362,6 +11366,8 @@ class Scheduler:
 
     def _should_defer_for_ssd_prefetch(self, request: Request) -> bool:
         # mlx: mx.load() is lazy, so a cold block is read inside the restore's eval.
+        if request.steering_mode == "auto":
+            return False
         if self.block_aware_cache is None or self.paged_ssd_cache_manager is None:
             return False
         rid = request.request_id
@@ -11437,6 +11443,8 @@ class Scheduler:
         return immediately, so running decode rows and chunked prefills continue
         on subsequent steps while the waiting head holds admission order.
         """
+        if request.steering_mode == "auto":
+            return False
         if self.block_aware_cache is None:
             return False
 
@@ -11578,6 +11586,16 @@ class Scheduler:
         if request.request_id in self._prefix_cache_prepared:
             return
 
+        # An auto-mode continuation can contain KV computed after the latch.
+        # Start every admission cold, including retries of the current turn.
+        cold_steering = request.steering_mode == "auto"
+        if cold_steering:
+            request.skip_cache_store = True
+            if request.steering_session is not None:
+                from mlx_vlm.models.qwen4_exp.flashalign import SteeringSession
+
+                request.steering_session = SteeringSession(latched=False)
+
         prefix_hook = getattr(self.model, "minimum_prefill_prefix", None)
         minimum_prefix = (
             prefix_hook(request.prompt_token_ids) if callable(prefix_hook) else 0
@@ -11587,7 +11605,8 @@ class Scheduler:
 
         # Check support before lookup, including partial prefix hits.
         if (
-            self.block_aware_cache is not None
+            not cold_steering
+            and self.block_aware_cache is not None
             and not self._model_has_unreconstructible_cache()
         ):
             # Use paged cache
@@ -11800,7 +11819,7 @@ class Scheduler:
                 request_id=request.request_id,
                 prompt_tokens=request.prompt_token_ids,
                 cached_tokens=request.cached_tokens,
-                prefix_cache=self.block_aware_cache,
+                prefix_cache=None if cold_steering else self.block_aware_cache,
                 extra_keys=request.vlm_extra_keys_for_cache,
                 extra_key_token_start=request.vlm_extra_key_token_start_for_cache,
                 extra_key_ranges=request.vlm_extra_key_ranges_for_cache,
@@ -12243,13 +12262,14 @@ class Scheduler:
                 set_batch_rope = getattr(target_model, "set_batch_rope_deltas", None)
                 if callable(set_batch_rope):
                     set_batch_rope(mx.array([request.rope_deltas]))
-                out = target_model(
-                    last_arr,
-                    cache=prefilled_cache,
-                    return_hidden=True,
-                    return_shared_kv=True,
-                )
-                mx.eval([c.state for c in prefilled_cache])
+                with self._steering_ctx(request, decision_phase=True):
+                    out = target_model(
+                        last_arr,
+                        cache=prefilled_cache,
+                        return_hidden=True,
+                        return_shared_kv=True,
+                    )
+                    mx.eval([c.state for c in prefilled_cache])
         except Exception as e:
             logger.warning(
                 "vlm_mtp final-prefill forward failed (%s); falling back "
@@ -12415,6 +12435,92 @@ class Scheduler:
             block_size,
         )
 
+    def _get_steering_sidecar(self) -> Any:
+        model = self.model
+        if model is None:
+            return None
+        for obj in (
+            model,
+            getattr(model, "language_model", None),
+            getattr(model, "_language_model", None),
+            getattr(model, "_vlm_model", None),
+            getattr(model, "model", None),
+        ):
+            if obj is not None:
+                sc = getattr(obj, "_steering_sidecar", None)
+                if sc is not None:
+                    return sc
+        vlm_inner = getattr(model, "_vlm_model", None)
+        if vlm_inner is not None:
+            lang = getattr(vlm_inner, "language_model", None)
+            if lang is not None:
+                sc = getattr(lang, "_steering_sidecar", None)
+                if sc is not None:
+                    return sc
+        return None
+
+    def _steering_ctx(self, request: "Request", *, decision_phase: bool = False):
+        sidecar = self._get_steering_sidecar()
+        if sidecar is None or not getattr(request, "steering_cache_key", None):
+            return nullcontext()
+        from mlx_vlm.models.qwen4_exp.flashalign import steering_context
+
+        return steering_context(
+            sidecar,
+            mode=request.steering_mode,
+            scale=request.steering_scale,
+            session=request.steering_session,
+            decision_phase=decision_phase,
+            latch_allowed=getattr(request, "steering_latch_allowed", True),
+        )
+
+    @staticmethod
+    def _steering_batch_key(request: "Request") -> tuple[str, float, Optional[str]]:
+        mode = getattr(request, "steering_mode", None) or "off"
+        if mode == "off" or not getattr(request, "steering_cache_key", None):
+            return ("off", 0.0, None)
+        scale = float(getattr(request, "steering_scale", 0.0) or 0.0)
+        if mode == "auto":
+            return ("auto", scale, request.request_id)
+        return ("on", scale, request.steering_cache_key)
+
+    def _steering_batch_compatible(
+        self, req_key: tuple[str, float, Optional[str]], scheduled: list["Request"]
+    ) -> bool:
+        if self._get_steering_sidecar() is None:
+            return True
+        mtp_rids = {
+            st.request.request_id for st in getattr(self, "_vlm_mtp_active", {}).values()
+        }
+        for rid, running_req in self.running.items():
+            if rid in mtp_rids:
+                continue
+            if self._steering_batch_key(running_req) != req_key:
+                return False
+        for request in (*self.prefilling, *scheduled):
+            if self._steering_batch_key(request) != req_key:
+                return False
+        return True
+
+    def _active_batch_steering_ctx(self):
+        if self._get_steering_sidecar() is None:
+            return nullcontext()
+        batch = self.batch_generator
+        uids = (
+            *batch._generation_batch.uids,
+            *batch._prompt_batch.uids,
+            *(sequence[0] for sequence in batch._unprocessed_sequences),
+        )
+        rows = [self.running.get(self.uid_to_request_id.get(uid)) for uid in uids]
+        steered = next((row for row in rows if row and row.steering_cache_key), None)
+        if steered is None:
+            return nullcontext()
+        key = self._steering_batch_key(steered)
+        if any(row is None or self._steering_batch_key(row) != key for row in rows):
+            raise RuntimeError("BatchGenerator contains incompatible steering rows")
+        decision = any(row.num_output_tokens == 0 for row in rows if row is not None)
+        return self._steering_ctx(steered, decision_phase=decision)
+
     def _step_vlm_mtp(self) -> list[_VLMMTPResponse]:
         """Advance every active vlm_mtp generator by one yield.
 
@@ -12428,7 +12534,9 @@ class Scheduler:
         responses: list[_VLMMTPResponse] = []
         for uid, state in list(self._vlm_mtp_active.items()):
             try:
-                with mx.stream(self._stream):
+                with mx.stream(self._stream), self._steering_ctx(
+                    state.request, decision_phase=False
+                ):
                     token_val = next(state.generator)
             except MTPProcessorContractError as exc:
                 # Keep the entry until response processing runs abort cleanup.
@@ -14044,6 +14152,13 @@ class Scheduler:
                 len(scheduled) > 0 or self.running or self.prefilling
             ):
                 # The offset RoPE would also shift running and prefilling rows.
+                self.waiting.appendleft(request)
+                break
+
+            # Steering batch homogeneity: never co-batch incompatible steering states
+            # inside BatchGenerator (vlm_mtp requests run isolated generators).
+            req_steer_key = self._steering_batch_key(request)
+            if not self._steering_batch_compatible(req_steer_key, scheduled):
                 self.waiting.appendleft(request)
                 break
 
@@ -16059,6 +16174,8 @@ class Scheduler:
 
     def _memory_requeue_blocker(self, request: "Request") -> str | None:
         """Why ``request`` cannot be requeued, or None. Safe on any thread."""
+        if request.steering_mode == "auto":
+            return "request requires cold prefill"
         request_id = request.request_id
         if request.memory_requeues >= self._MAX_MEMORY_REQUEUES:
             return "requeue budget spent"
@@ -16491,7 +16608,8 @@ class Scheduler:
                     self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
                 _t_decode_start = time.perf_counter()
                 if self.batch_generator is not None:
-                    responses = list(self.batch_generator.next_generated())
+                    with self._active_batch_steering_ctx():
+                        responses = list(self.batch_generator.next_generated())
                 else:
                     responses = []
                 # Drive vlm_mtp generators alongside BatchGenerator. Order

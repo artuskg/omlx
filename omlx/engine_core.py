@@ -40,6 +40,7 @@ import mlx.core as mx
 
 from .custom_kernels.quant_matmul.fast import share_command_queue
 from .exceptions import (
+    InvalidRequestError,
     PrefillMemoryAbortedError,
     PrefillMemoryExceededError,
     RequestAbortedError,
@@ -786,6 +787,25 @@ class EngineCore:
                     self._mark_request_finished(rid)
                 await asyncio.sleep(0.1)
 
+    def resolve_steering_request(self, mode: str | None, scale: float | None):
+        """Resolve settings without starting generation or changing model state."""
+        if mode == "off" or (scale is not None and float(scale) == 0.0):
+            return None, "off", 0.0
+        sidecar = self.scheduler._get_steering_sidecar()
+        if sidecar is None:
+            if mode in ("on", "auto") or (
+                mode is None and scale is not None and scale > 0
+            ):
+                raise InvalidRequestError(
+                    "Steering is unavailable for this model.", field="steering_mode"
+                )
+            return None, "off", 0.0
+        try:
+            mode, scale = sidecar.resolve_request_settings(mode, scale)
+        except ValueError as exc:
+            raise InvalidRequestError(str(exc), field="steering_mode") from exc
+        return sidecar, mode, scale
+
     async def add_request(
         self,
         prompt: Union[str, List[int]],
@@ -810,6 +830,9 @@ class EngineCore:
         benchmark_trace: bool = False,
         benchmark_ane_sequence_length: int = 0,
         tools: list[dict[str, Any]] | None = None,
+        steering_mode: Optional[str] = None,
+        steering_scale: Optional[float] = None,
+        steering_latch_allowed: bool = False,
     ) -> str:
         """
         Add a request for processing.
@@ -871,6 +894,25 @@ class EngineCore:
             request.generation_prompt_persists = bool(generation_prompt_persists)
         if system_prefix_ids:
             request.system_prefix_ids = system_prefix_ids
+
+        request.steering_latch_allowed = steering_latch_allowed
+        if not steering_latch_allowed:
+            steering_mode, steering_scale = "off", 0.0
+        sidecar, mode, scale = self.resolve_steering_request(
+            steering_mode, steering_scale
+        )
+        request.steering_mode = mode
+        request.steering_scale = scale
+        if sidecar is not None:
+            request.steering_cache_key = sidecar.request_cache_key(mode, scale)
+        if request.steering_cache_key:
+            from mlx_vlm.models.qwen4_exp.flashalign import SteeringSession
+
+            request.steering_session = SteeringSession(latched=(mode == "on"))
+            request.packed_prefill_excluded = True
+            request._specprefill_enabled = False
+        if mode == "auto":
+            request.skip_cache_store = True
 
         # Setup output collector with stream_interval from config
         self._output_collectors[request_id] = RequestOutputCollector(aggregate=True)

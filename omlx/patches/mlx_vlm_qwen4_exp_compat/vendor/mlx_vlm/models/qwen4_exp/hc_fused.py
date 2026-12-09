@@ -420,6 +420,117 @@ _NDN_WRITE_LOAD = r"""
     }
 """
 
+_NDN_WRITE_FLASHALIGN_LOAD = r"""
+    const device T* bq = branch + (size_t)row * H;
+    const size_t row_base = (size_t)row * K;
+    const float g0 = float(gate[(size_t)row * HC + 0]);
+    const float g1 = float(gate[(size_t)row * HC + 1]);
+    const float g2 = float(gate[(size_t)row * HC + 2]);
+    const float g3 = float(gate[(size_t)row * HC + 3]);
+    const float fa_dose = fa_params[0];
+    const float fa_tau_trig = fa_params[1];
+    const float fa_tau_tgt1 = fa_params[2];
+    const float fa_tau_tgt2 = fa_params[3];
+    const bool fa_restore = (fa_params[4] > 0.5f);
+    const bool fa_use_q2 = (fa_params[5] > 0.5f);
+    float ld_w = 0.0f;
+    float ld_1 = 0.0f;
+    float ld_2 = 0.0f;
+    float ss_before = 0.0f;
+    float q1s[PER];
+    float q2s[PER];
+    for (int i = 0; i < PER; ++i) {
+        const int k = int(t) + i * 256;
+        if (k < H) {
+            const float bv = float(bq[k]);
+            const T y0 = T(float(x[row_base + 0 * H + k]) + float(T(bv * g0)));
+            const T y1 = T(float(x[row_base + 1 * H + k]) + float(T(bv * g1)));
+            const T y2 = T(float(x[row_base + 2 * H + k]) + float(T(bv * g2)));
+            const T y3 = T(float(x[row_base + 3 * H + k]) + float(T(bv * g3)));
+            const float f0 = float(y0);
+            const float f1 = float(y1);
+            const float f2 = float(y2);
+            const float f3 = float(y3);
+            ld_w += f0 * fa_w[0 * H + k] + f1 * fa_w[1 * H + k] + f2 * fa_w[2 * H + k] + f3 * fa_w[3 * H + k];
+            ld_1 += f0 * fa_q1[0 * H + k] + f1 * fa_q1[1 * H + k] + f2 * fa_q1[2 * H + k] + f3 * fa_q1[3 * H + k];
+            if (fa_use_q2) {
+                ld_2 += f0 * fa_q2[0 * H + k] + f1 * fa_q2[1 * H + k] + f2 * fa_q2[2 * H + k] + f3 * fa_q2[3 * H + k];
+            }
+            const T ys = (s == 0) ? y0 : ((s == 1) ? y1 : ((s == 2) ? y2 : y3));
+            const float fs = float(ys);
+            v[i] = fs;
+            if (i == int(g)) y_mine = ys;
+            ss_before += fs * fs;
+            q1s[i] = fa_q1[(size_t)s * H + k];
+            q2s[i] = fa_use_q2 ? fa_q2[(size_t)s * H + k] : 0.0f;
+        } else {
+            v[i] = 0.0f;
+            q1s[i] = 0.0f;
+            q2s[i] = 0.0f;
+        }
+    }
+    threadgroup float fa_part[24];
+    ld_w = simd_sum(ld_w);
+    ld_1 = simd_sum(ld_1);
+    ld_2 = simd_sum(ld_2);
+    if (lane == 0) {
+        fa_part[sg] = ld_w;
+        fa_part[8 + sg] = ld_1;
+        fa_part[16 + sg] = ld_2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float dot_w = 0.0f;
+    float dot_1 = 0.0f;
+    float dot_2 = 0.0f;
+    for (int i = 0; i < 8; ++i) {
+        dot_w += fa_part[i];
+        dot_1 += fa_part[8 + i];
+        dot_2 += fa_part[16 + i];
+    }
+    const bool fa_active = (fa_dose != 0.0f) && (dot_w > fa_tau_trig);
+    if (fa_active) {
+        const float a1 = fa_dose * (dot_1 - fa_tau_tgt1);
+        const float a2 = fa_use_q2 ? (fa_dose * (dot_2 - fa_tau_tgt2)) : 0.0f;
+        float ss_after = 0.0f;
+        for (int i = 0; i < PER; ++i) {
+            v[i] = v[i] - a1 * q1s[i] - a2 * q2s[i];
+            ss_after += v[i] * v[i];
+        }
+        if (fa_restore) {
+            threadgroup float fa_npart[16];
+            ss_before = simd_sum(ss_before);
+            ss_after = simd_sum(ss_after);
+            if (lane == 0) {
+                fa_npart[sg] = ss_before;
+                fa_npart[8 + sg] = ss_after;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float nb = 0.0f;
+            float na = 0.0f;
+            for (int i = 0; i < 8; ++i) {
+                nb += fa_npart[i];
+                na += fa_npart[8 + i];
+            }
+            const float nscale = metal::sqrt((nb + 1e-12f) / (na + 1e-12f));
+            for (int i = 0; i < PER; ++i) {
+                const T yt = T(v[i] * nscale);
+                if (i == int(g)) y_mine = yt;
+                v[i] = float(yt);
+                ss += v[i] * v[i];
+            }
+        } else {
+            for (int i = 0; i < PER; ++i) {
+                const T yt = T(v[i]);
+                if (i == int(g)) y_mine = yt;
+                v[i] = float(yt);
+                ss += v[i] * v[i];
+            }
+        }
+    } else {
+        ss = ss_before;
+    }
+"""
+
 
 def _ndn_source(load: str, write: bool) -> str:
     return _NDN_SOURCE_TEMPLATE.replace("    // LOAD\n", load).replace(
@@ -429,6 +540,7 @@ def _ndn_source(load: str, write: bool) -> str:
 
 _NDN_SOURCE = _ndn_source(_NDN_LOAD, write=False)
 _NDNW_SOURCE = _ndn_source(_NDN_WRITE_LOAD, write=True)
+_NDNW_FLASHALIGN_SOURCE = _ndn_source(_NDN_WRITE_FLASHALIGN_LOAD, write=True)
 
 # _U2_SOURCE: threadgroup y owns up rows j = s * HB + hh (n = s * H + y * HB + hh).
 # Every threadgroup combines the slice sums as _D_SOURCE does (part[0] + part[1]
@@ -988,9 +1100,12 @@ def _decode_v2_tile(
     return None
 
 
-def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject, rps):
-    """(written or None, normed, parts): the stream norm (with the pending write)
-    and the per-slice down/inject simd sums, parts[row][slice][R + HC], in one launch."""
+def _kernel_norm_down(
+    module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject, rps, flashalign=None
+):
+    """(written or None, normed, parts): the stream norm (with the pending write and optional
+    fused Rank-2 FlashAlign projection + norm restoration) and the per-slice down/inject simd
+    sums, parts[row][slice][R + HC], in one launch."""
     width = hc * hidden
     tensors = inject if inject is not None else down
     inputs = [
@@ -1032,6 +1147,21 @@ def _kernel_norm_down(module, flat, operands, rows, hc, hidden, lowrank, dtype, 
             header=_V2_HEADER,
         )(inputs=[flat, *inputs], output_shapes=shapes, output_dtypes=types, **launch)
         return None, normed, parts
+    if flashalign is not None:
+        fa_w, fa_q1, fa_q2, fa_params = flashalign
+        written, normed, parts = _kernel(
+            "omlx_qwen4_hc_decode_write_flashalign_norm_down",
+            ["x", "branch", "gate", *names, "fa_w", "fa_q1", "fa_q2", "fa_params"],
+            ["y_out", "xn", "parts"],
+            _NDNW_FLASHALIGN_SOURCE,
+            header=_V2_HEADER,
+        )(
+            inputs=[flat, *operands, *inputs, fa_w, fa_q1, fa_q2, fa_params],
+            output_shapes=[(rows, width), *shapes],
+            output_dtypes=[dtype, *types],
+            **launch,
+        )
+        return written, normed, parts
     written, normed, parts = _kernel(
         "omlx_qwen4_hc_decode_write_norm_down",
         ["x", "branch", "gate", *names],
@@ -1396,13 +1526,15 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
         return None
 
 
-def fused_forward(module, hyper_input, write=None):
+def fused_forward(module, hyper_input, write=None, flashalign=None):
     """Return fused outputs, or None on construction or first-evaluation failure.
 
     ``write`` is a pending ``(branch, gate)`` residual write onto ``hyper_input``,
     applied inside the norm kernel as in :func:`prefill_forward`; the written
     stream is the passthrough, and a module without inject weights returns
     ``(mixed, written)``.
+    ``flashalign`` is an optional pre-packed ``(fa_w, fa_q1, fa_q2, fa_params)``
+    tuple fused directly into ``_NDNW_FLASHALIGN_SOURCE`` on the decode/verify path.
     """
     global _FAILURE_LOGGED
     try:
@@ -1420,10 +1552,13 @@ def fused_forward(module, hyper_input, write=None):
             if operands is None:
                 return None
         tile = _decode_v2_tile(rows, hc, hidden, lowrank, up.bits, inject is not None)
+        if flashalign is not None and (tile is None or operands is None):
+            return None
         if tile is not None:
             rps, up_threads = tile
             written, normed, parts = _kernel_norm_down(
-                module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject, rps
+                module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject, rps,
+                flashalign=flashalign,
             )
             mixed, injection = _kernel_up_mix(
                 normed, parts, rows, hc, hidden, lowrank, dtype, up, inject is not None, up_threads
@@ -1501,6 +1636,7 @@ def fused_forward(module, hyper_input, write=None):
             up.group_size,
             inject.group_size if inject is not None else None,
             write is not None,
+            flashalign is not None,
             tile,
         )
         if signature not in _VALIDATED:

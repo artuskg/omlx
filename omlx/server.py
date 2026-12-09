@@ -4833,7 +4833,7 @@ async def create_completion(
                 req_xtc_threshold=getattr(request, "xtc_threshold", None),
             )
 
-            gen_kwargs = {}
+            gen_kwargs = {"steering_mode": "off"}
             thinking_budget = _resolve_thinking_budget(request, request.model)
             if thinking_budget is not None:
                 gen_kwargs["thinking_budget"] = thinking_budget
@@ -5139,6 +5139,39 @@ def _apply_preserve_thinking_default(
         merged_ct_kwargs["preserve_thinking"] = True
 
 
+def _chat_steering_allowed(request: ChatCompletionRequest) -> bool:
+    if not request.messages or request.messages[-1].role != "user":
+        return False
+    for message in reversed(request.messages):
+        if message.role == "assistant":
+            break
+        if message.role in ("system", "developer"):
+            continue
+        if (
+            message.role != "user"
+            or message.partial
+            or message.tool_call_id
+            or message.tool_calls
+        ):
+            return False
+        content = message.content
+        if isinstance(content, str):
+            parts = [content]
+        elif isinstance(content, list) and content:
+            parts = []
+            for part in content:
+                kind = part.get("type") if isinstance(part, dict) else part.type
+                value = part.get("text") if isinstance(part, dict) else part.text
+                if kind != "text" or not isinstance(value, str):
+                    return False
+                parts.append(value)
+        else:
+            return False
+        if "<tool_response" in "".join(parts).lower():
+            return False
+    return True
+
+
 @app.post("/v1/chat/completions")
 async def create_chat_completion(
     request: ChatCompletionRequest,
@@ -5165,9 +5198,12 @@ async def create_chat_completion(
     ```
     """
     _reject_lone_surrogates(request)
-    if request.requests_active_steering:
+    steering_allowed = _chat_steering_allowed(request)
+    if request.requests_active_steering and (
+        not steering_allowed or is_markitdown_model(request.model)
+    ):
         raise InvalidRequestError(
-            "Steering is unavailable for this endpoint.", field="steering_mode"
+            "Steering requires a plain user turn.", field="steering_mode"
         )
     # Log incoming request summary at debug, message content at trace
     logger.debug(
@@ -5199,6 +5235,14 @@ async def create_chat_completion(
         load_start = time.perf_counter()
         engine = await get_engine_for_model(request.model, lease=lease)
         model_load_duration = time.perf_counter() - load_start
+        steering_mode = request.steering_mode if steering_allowed else "off"
+        steering_scale = request.steering_scale if steering_allowed else 0.0
+        if isinstance(engine, (BatchedEngine, VLMBatchedEngine)):
+            engine._engine.engine.resolve_steering_request(steering_mode, steering_scale)
+        elif request.requests_active_steering:
+            raise InvalidRequestError(
+                "Steering is unavailable for this model.", field="steering_mode"
+            )
         lease.limit_gpu_power(_resolve_gpu_power_limit(request, request.model))
 
         # Use the exact model selected by the pool, including fallback.
@@ -5411,6 +5455,12 @@ async def create_chat_completion(
             chat_kwargs["specprefill_keep_pct"] = request.specprefill_keep_pct
         if getattr(request, "specprefill_threshold", None) is not None:
             chat_kwargs["specprefill_threshold"] = request.specprefill_threshold
+
+        chat_kwargs.update(
+            steering_mode=steering_mode,
+            steering_scale=steering_scale,
+            steering_latch_allowed=steering_allowed,
+        )
 
         if request.stop:
             chat_kwargs["stop"] = request.stop
@@ -6279,7 +6329,7 @@ async def stream_completion(
         req_xtc_probability=getattr(request, "xtc_probability", None),
         req_xtc_threshold=getattr(request, "xtc_threshold", None),
     )
-    gen_kwargs = {}
+    gen_kwargs = {"steering_mode": "off"}
     thinking_budget = _resolve_thinking_budget(request, request.model)
     if thinking_budget is not None:
         gen_kwargs["thinking_budget"] = thinking_budget
@@ -8243,6 +8293,7 @@ async def create_anthropic_message(
         )
 
         chat_kwargs = {
+            "steering_mode": "off",
             "max_tokens": max_tokens,
             "temperature": temperature,
             "top_p": top_p,
@@ -9058,6 +9109,7 @@ async def create_response(
             req_max_tokens=request.max_output_tokens,
         )
         chat_kwargs = {
+            "steering_mode": "off",
             "max_tokens": max_tokens,
             "temperature": temperature,
             "top_p": top_p,
